@@ -11,15 +11,15 @@ WORKDIR /src
 RUN python -m venv venv
 ENV PATH="/src/venv/bin:$PATH"
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    && rm -rf /var/lib/apt/lists/*
+# Copy dependency definitions first
+COPY requirements.txt /src/
 
-# Copy the current directory contents into the container at /src
-COPY requirements.txt src/ /src/
+# Install Python dependencies
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
 
-# Install any needed packages specified in requirements.txt
-RUN pip install --upgrade pip && pip install -r requirements.txt
+# Copy application source code last
+COPY src/ /src/
 
 # Run app.py when the container launches
 ENTRYPOINT ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8002"]
