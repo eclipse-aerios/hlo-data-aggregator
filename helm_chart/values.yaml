@@ -30,5 +30,5 @@ EnvVar:
   consumerTopic: "fe2data"
   producerTopic: "data2allocator"
   #aeriOS-k8s-shim
-  k8sShimUrl: "http://aeriOS-k8s-shim-service.default.svc.cluster.local"
+  k8sShimUrl: "http://aerios-k8s-shim-service.default.svc.cluster.local"
   k8sShimPort: "8085"
