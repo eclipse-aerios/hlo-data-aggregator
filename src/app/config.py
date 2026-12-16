@@ -43,12 +43,6 @@ consumer_config = {
     'bootstrap.servers':
     os.environ.get('BOOTSTRAP_SERVERS',
                    'nats://nats.nats.svc.cluster.local:4222'),
-    # Used as the JetStream durable consumer name (replaces Kafka group.id).
-    'group.id':
-    os.environ.get('GROUP_ID', 'python-consumer-dev'),
-    # 'earliest' -> DeliverPolicy.ALL, anything else -> DeliverPolicy.NEW
-    'auto.offset.reset':
-    os.environ.get('AUTO_OFFSET_RESET', 'earliest')
 }
 
 producer_config = {
