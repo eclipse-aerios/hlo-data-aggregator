@@ -75,9 +75,28 @@ async def _ensure_stream(js) -> None:
                     config.STREAM_NAME, config.CONSUMER_TOPIC)
 
 
+async def _on_error(ex: Exception) -> None:
+    logger.error("NATS client error: %s", ex)
+
+
+async def _on_disconnected() -> None:
+    logger.warning("NATS client disconnected")
+
+
+async def _on_reconnected() -> None:
+    logger.info("NATS client reconnected")
+
+
 async def _consume_forever() -> None:
     nc = await nats.connect(
-        servers=config.consumer_config['bootstrap.servers'])
+        servers=config.consumer_config['bootstrap.servers'],
+        name=config.consumer_config['client.id'],
+        connect_timeout=config.consumer_config['connect.timeout'],
+        max_reconnect_attempts=config.consumer_config['max.reconnect.attempts'],
+        error_cb=_on_error,
+        disconnected_cb=_on_disconnected,
+        reconnected_cb=_on_reconnected,
+    )
     try:
         js = nc.jetstream()
         await _ensure_stream(js)

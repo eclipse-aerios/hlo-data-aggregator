@@ -43,6 +43,12 @@ consumer_config = {
     'bootstrap.servers':
     os.environ.get('BOOTSTRAP_SERVERS',
                    'nats://nats.nats.svc.cluster.local:4222'),
+    'client.id':
+    'python-consumer-dev',
+    'connect.timeout':
+    5,  # Seconds to wait for the initial connection
+    'max.reconnect.attempts':
+    5,  # Reconnects before the client gives up and _consume_forever retries
 }
 
 producer_config = {
