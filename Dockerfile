@@ -1,5 +1,5 @@
 # Use an official Python runtime as a parent image
-FROM python:3.10-slim
+FROM python:3.14-slim
 
 # Set an environment variable to ensure Python outputs are sent straight to terminal without being first buffered
 ENV PYTHONUNBUFFERED 1

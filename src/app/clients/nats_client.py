@@ -1,10 +1,27 @@
 '''
-    Protobuf and kafka related functions
+    Protobuf and message-broker related functions.
+
+    The broker is NATS JetStream; this replaces the previous RedPanda/Kafka
+    implementation. Function names mirror it (produce_message, reset_producer,
+    serialize_to_bytes, parse_from_bytes) so callers only need to update the
+    import.
 '''
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from threading import Lock, Thread
 from typing import List, Optional
-from threading import Lock
-from confluent_kafka import Producer, KafkaException
-from app.config import PRODUCER_TOPIC, producer_config, DEV
+
+import nats
+from nats.aio.client import Client as NatsClient
+from nats.errors import Error as NatsError
+from nats.js import JetStreamContext
+from nats.js.api import RetentionPolicy, StorageType, StreamConfig
+from nats.js.errors import NotFoundError
+
+from app.config import (PRODUCER_TOPIC, STREAM_NAME, STREAM_SUBJECTS,
+                        producer_config, DEV)
 from app.utils.log import get_app_logger
 from app.app_models.protobuf.generated import data_aggregator_pb2 as aggregator
 from app.app_models.protobuf.generated import hlo_pb2 as hlo
@@ -12,6 +29,7 @@ from app.app_models.api import aeros_continuum as aeros_c
 from app.utils import errors
 
 logger = get_app_logger()
+
 
 ###################################################
 ############ aerOS Pydantic to Protobuf  ##########
@@ -235,7 +253,7 @@ def get_service_component_requirement(
 def create_hloallocator_output(
         payload: aeros_c.HLOAllocatorOutput) -> aggregator.HLOAllocatorOutput:
     """
-        Create kafka protobuf message for HLO_ALLOCATOR
+        Create protobuf message for HLO_ALLOCATOR
     """
     message = aggregator.HLOAllocatorOutput()
     for item in payload:
@@ -264,91 +282,159 @@ def create_fake_feinput():
     return message
 
 
-_producer: Optional[Producer] = None
+_loop: Optional[asyncio.AbstractEventLoop] = None
+_loop_thread: Optional[Thread] = None
+_producer: Optional[NatsClient] = None
 _producer_lock = Lock()
 
 
-def _get_producer() -> Producer:
-    '''
-    Get a singleton Kafka producer instance, initializing it if necessary.
-    '''
+# --------------------------------------------------------------------------- #
+# Background event loop
+# --------------------------------------------------------------------------- #
+def _get_loop() -> asyncio.AbstractEventLoop:
+    """
+    Lazily start a daemon thread running a private event loop. nats-py is
+    asyncio-only, and this lets the connection be reused across calls coming
+    from synchronous callers (loop.py's consumer loop, routers.py).
+    """
+    global _loop, _loop_thread
+
+    if _loop is None:
+        with _producer_lock:
+            if _loop is None:
+                loop = asyncio.new_event_loop()
+                thread = Thread(target=loop.run_forever,
+                                name="nats-producer-loop",
+                                daemon=True)
+                thread.start()
+                _loop, _loop_thread = loop, thread
+                logger.info("NATS producer event loop started")
+
+    return _loop
+
+
+def _run(coro, timeout: float):
+    """
+    Run a coroutine on the background loop and block until it finishes.
+    """
+    future = asyncio.run_coroutine_threadsafe(coro, _get_loop())
+    try:
+        return future.result(timeout=timeout)
+    except FutureTimeoutError:
+        future.cancel()
+        raise
+
+
+# --------------------------------------------------------------------------- #
+# Connection management (runs on the background loop)
+# --------------------------------------------------------------------------- #
+async def _ensure_stream(js: JetStreamContext) -> None:
+    """
+    Make sure the stream exists and covers PRODUCER_TOPIC (idempotent).
+    """
+    subjects = list(STREAM_SUBJECTS)
+    if PRODUCER_TOPIC and PRODUCER_TOPIC not in subjects:
+        subjects.append(PRODUCER_TOPIC)
+
+    try:
+        info = await js.stream_info(STREAM_NAME)
+    except NotFoundError:
+        await js.add_stream(
+            StreamConfig(
+                name=STREAM_NAME,
+                subjects=subjects,
+                retention=RetentionPolicy.WORK_QUEUE,
+                storage=StorageType.FILE,
+            ))
+        logger.info("NATS stream %s created with subjects %s", STREAM_NAME,
+                    subjects)
+        return
+
+    existing = list(info.config.subjects or [])
+    if PRODUCER_TOPIC and PRODUCER_TOPIC not in existing:
+        info.config.subjects = existing + [PRODUCER_TOPIC]
+        await js.update_stream(info.config)
+        logger.info("NATS stream %s updated to include subject %s",
+                    STREAM_NAME, PRODUCER_TOPIC)
+
+
+async def _connect() -> NatsClient:
+    nc = await nats.connect(
+        servers=producer_config['bootstrap.servers'],
+        name=producer_config['client.id'],
+        connect_timeout=producer_config['connect.timeout'],
+        max_reconnect_attempts=producer_config['max.reconnect.attempts'],
+        error_cb=_on_error,
+        disconnected_cb=_on_disconnected,
+        reconnected_cb=_on_reconnected,
+    )
+    await _ensure_stream(nc.jetstream())
+    return nc
+
+
+async def _on_error(ex: Exception) -> None:
+    logger.error("NATS client error: %s", ex)
+
+
+async def _on_disconnected() -> None:
+    logger.warning("NATS client disconnected")
+
+
+async def _on_reconnected() -> None:
+    logger.info("NATS client reconnected")
+
+
+async def _get_producer_async() -> NatsClient:
+    """
+    Lazily initialize and reuse a single NATS connection.
+    """
     global _producer
 
-    if _producer is None:
-        with _producer_lock:
-            if _producer is None:
-                try:
-                    _producer = Producer(producer_config)
-                    logger.info("Kafka producer initialized")
-                except Exception as ex:
-                    raise errors.ServiceUnavailableError(
-                        f"Failed to initialize Kafka producer: {ex}") from ex
+    if _producer is None or _producer.is_closed:
+        try:
+            _producer = await _connect()
+            logger.info("NATS producer initialized (%s)",
+                        producer_config['bootstrap.servers'])
+        except Exception as ex:
+            _producer = None
+            raise errors.ServiceUnavailableError(
+                f"Failed to initialize NATS producer: {ex}") from ex
 
     return _producer
 
 
-def _discard_outstanding_messages(producer: Producer) -> None:
-    '''
-    Discard any outstanding messages in the producer's queue and in-flight messages.
-    '''
-    try:
-        producer.purge(in_queue=True, in_flight=True, blocking=True)
-    except Exception as ex:
-        logger.warning("Kafka producer purge failed during reset: %s", ex)
+async def _close_producer_async() -> None:
+    global _producer
 
+    nc, _producer = _producer, None
+    if nc is None or nc.is_closed:
+        return
     try:
-        producer.flush(timeout=1)
+        await asyncio.wait_for(nc.drain(), timeout=2)
     except Exception as ex:
-        logger.warning("Kafka producer final flush failed during reset: %s",
-                       ex)
+        logger.warning("NATS producer drain failed during reset: %s", ex)
+        try:
+            await nc.close()
+        except Exception:
+            pass
 
 
 def reset_producer() -> None:
     '''
-        Reset the Kafka producer by discarding outstanding messages and reinitializing.
+        Drop the cached NATS connection. The next call will recreate it.
     '''
-    global _producer
+    if _loop is None:
+        return
+    try:
+        _run(_close_producer_async(), timeout=5)
+    except Exception as ex:
+        logger.warning("NATS producer reset failed: %s", ex)
+    logger.warning("NATS producer reset")
 
-    with _producer_lock:
-        if _producer is not None:
-            _discard_outstanding_messages(_producer)
-            _producer = None
-            logger.warning("Kafka producer reset")
 
-
-def produce_message(payload2allocator, timeout: float = 10.0) -> None:
-    """
-    Produce allocator output to Kafka and wait for delivery confirmation.
-    """
-    producer = _get_producer()
-
-    delivery_error = None
-    delivered = False
-
-    def on_delivery(err, msg) -> None:
-        nonlocal delivery_error, delivered
-
-        if err is not None:
-            err_str = str(err)
-
-            if "Purged in queue" in err_str or "Purged in flight" in err_str:
-                logger.warning(
-                    "Kafka message purged during cleanup: %s",
-                    err,
-                )
-                return
-
-            delivery_error = err
-            logger.error("Kafka delivery failed: %s", err)
-            return
-
-        delivered = True
-        logger.info(
-            "Message delivered to %s [%s] offset %s",
-            msg.topic(),
-            msg.partition(),
-            msg.offset(),
-        )
+async def _publish_async(payload2allocator, timeout: float):
+    nc = await _get_producer_async()
+    js = nc.jetstream(timeout=timeout)
 
     message = create_hloallocator_output(payload=payload2allocator)
     logger.info("Protobuf message: %s", message)
@@ -358,62 +444,47 @@ def produce_message(payload2allocator, timeout: float = 10.0) -> None:
     if DEV:
         logger.info("Binary message: %s", protobuf_msg)
 
+    return await js.publish(PRODUCER_TOPIC, protobuf_msg, timeout=timeout)
+
+
+def produce_message(payload2allocator, timeout: float = 10.0) -> None:
+    """
+    Produce allocator output to NATS and wait for delivery confirmation.
+    """
     try:
-        producer.produce(
-            topic=PRODUCER_TOPIC,
-            value=protobuf_msg,
-            callback=on_delivery,
-        )
-    except BufferError as ex:
+        ack = _run(_publish_async(payload2allocator, timeout), timeout + 1)
+    except errors.aeriosError:
+        raise
+    except (NatsError, asyncio.TimeoutError, FutureTimeoutError,
+            OSError) as ex:
         reset_producer()
+        logger.error("NATS delivery failed: %s", ex)
         raise errors.ServiceUnavailableError(
-            f"Kafka local producer queue is full: {ex}") from ex
-    except KafkaException as ex:
-        reset_producer()
-        raise errors.ServiceUnavailableError(
-            f"Kafka enqueue failed: {ex}") from ex
+            f"NATS publish failed: {ex}") from ex
     except Exception as ex:
         reset_producer()
+        logger.error("Unexpected NATS failure: %s", ex)
         raise errors.ServiceUnavailableError(
-            f"Unexpected Kafka enqueue failure: {ex}") from ex
+            f"Unexpected NATS publish failure: {ex}") from ex
 
-    try:
-        remaining = producer.flush(timeout=timeout)
-    except KafkaException as ex:
-        reset_producer()
-        raise errors.ServiceUnavailableError(
-            f"Kafka flush failed: {ex}") from ex
-    except Exception as ex:
-        reset_producer()
-        raise errors.ServiceUnavailableError(
-            f"Unexpected Kafka flush failure: {ex}") from ex
-
-    if remaining > 0:
-        reset_producer()
-        raise errors.ServiceUnavailableError(
-            f"Kafka flush timed out; {remaining} undelivered messages remain")
-
-    if delivery_error is not None:
-        reset_producer()
-        raise errors.ServiceUnavailableError(
-            f"Kafka delivery failed: {delivery_error}")
-
-    if not delivered:
-        reset_producer()
-        raise errors.ServiceUnavailableError(
-            "Kafka message was not confirmed as delivered")
+    logger.info(
+        "Message delivered to %s stream %s seq %s",
+        PRODUCER_TOPIC,
+        ack.stream,
+        ack.seq,
+    )
 
 
 def serialize_to_bytes(data_output):
     '''
-        Binary Serialize string to be sent to kafka as protobuf message
+        Binary serialize a message to be sent to NATS as a protobuf message
     '''
     return data_output.SerializeToString()
 
 
 def parse_from_bytes(data):
     '''
-        Parse received kafka protobuf message from binary to string
+        Parse a received NATS protobuf message from binary to string
     '''
     feinput = aggregator.HLOFEInput()
     feinput.ParseFromString(data)

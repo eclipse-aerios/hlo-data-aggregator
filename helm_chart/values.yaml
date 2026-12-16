@@ -23,10 +23,8 @@ EnvVar:
   #ngsi-ld
   url: "http://orion-ld-broker.default.svc.cluster.local"
   port: "1026"
-  #Redpanda
-  bootstrapServers: "redpanda-0.redpanda.redpanda.svc.cluster.local:9093"
-  groupId: "python-consumer"
-  autoOffsetReset: "earliest"
+  #NATS JetStream
+  bootstrapServers: "nats://nats.nats.svc.cluster.local:4222"
   consumerTopic: "fe2data"
   producerTopic: "data2allocator"
   #aeriOS-k8s-shim

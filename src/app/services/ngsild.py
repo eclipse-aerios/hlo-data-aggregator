@@ -5,7 +5,7 @@ from typing import List
 from app.clients.cb_client import CBClient
 import app.app_models.api.aeros_continuum as aeros_C
 from app.services import continuum as c_utils
-from app.clients.kafka_client import produce_message
+from app.clients.nats_client import produce_message
 from app.utils.log import get_app_logger
 from app.config import DEV
 

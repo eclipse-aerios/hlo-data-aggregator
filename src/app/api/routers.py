@@ -1,6 +1,7 @@
 '''
   Class docstring
 '''
+import asyncio
 import threading
 from fastapi import APIRouter, BackgroundTasks
 from app.loop import run
@@ -11,16 +12,16 @@ from app.services import ngsild
 logger = get_app_logger()
 
 
-async def kafka_loop():
+async def nats_loop():
     '''
-    New thread for the kafka consumer
+    New thread for the NATS consumer
     '''
-    thread = threading.Thread(target=run, args=())
+    thread = threading.Thread(target=lambda: asyncio.run(run()), args=())
     thread.daemon = True  # Optional: makes the thread terminate when the main process does
     thread.start()
 
 
-router = APIRouter(on_startup=[kafka_loop])
+router = APIRouter(on_startup=[nats_loop])
 
 
 @router.post("/ie-alert",
