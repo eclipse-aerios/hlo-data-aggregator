@@ -85,7 +85,12 @@ async def _consume_forever() -> None:
         deliver_policy = (DeliverPolicy.ALL
                           if config.consumer_config['auto.offset.reset']
                           == 'earliest' else DeliverPolicy.NEW)
-        durable = config.consumer_config['group.id']
+        # NATS JetStream durable consumers are scoped to the stream, not
+        # the subject, unlike Kafka's group.id (which is scoped per topic).
+        # Since multiple services share the HLO stream with the same
+        # GROUP_ID default/Helm value, qualify the durable name with the
+        # subject to keep each service's consumer independent.
+        durable = f"{config.consumer_config['group.id']}-{config.CONSUMER_TOPIC}"
 
         sub = await js.pull_subscribe(
             config.CONSUMER_TOPIC,
