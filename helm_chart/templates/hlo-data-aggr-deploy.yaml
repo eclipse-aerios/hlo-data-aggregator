@@ -29,10 +29,6 @@ spec:
           value: "{{ .Values.EnvVar.port }}"
         - name: BOOTSTRAP_SERVERS
           value: "{{ .Values.EnvVar.bootstrapServers }}"
-        - name: GROUP_ID
-          value: "{{ .Values.EnvVar.groupId }}"
-        - name: AUTO_OFFSET_RESET
-          value: "{{ .Values.EnvVar.autoOffsetReset }}"
         - name: CONSUMER_TOPIC
           value: "{{ .Values.EnvVar.consumerTopic }}"
         - name: PRODUCER_TOPIC

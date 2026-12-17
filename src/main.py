@@ -1,16 +1,14 @@
 '''
     HLO Data Aggregator
-    a) Receive Redapanda message ('fe2data' topic) from HLO_FE_EP, according to protobuf 'message HLOFEInput' 
+    a) Receive NATS message ('fe2data' subject) from HLO_FE_EP, according to protobuf 'message HLOFEInput' 
     b) Query CB for Service data
     c) Format query with minimum IE requirements for CB
     d) Query CB for candidate IEs
     e) Create message for HLO_Allocator, according to protobuf 'message HLOAllocatorOutput'
-    f) Produce message to redpanda ('data2allocator' topic) to HLO_Allocator
+    f) Produce message to NATS ('data2allocator' subject) to HLO_Allocator
 
-    For developing use the following to access redpanDa (VPN is required first)
-    kubectl port-forward -n redpanda svc/redpanda 9093:9093
-    And add a record in /etc/hosts:
-        127.0.0.1  redpanda-0.redpanda.redpanda.svc.cluster.local
+    For developing use the following to access the NATS server (VPN is required first)
+    kubectl port-forward -n nats svc/nats 4222:4222
 
 '''
 from app import app

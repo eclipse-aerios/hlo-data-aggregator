@@ -31,31 +31,34 @@ TOKEN_URL = f"{K8S_SHIM_URL}:{K8S_SHIM_PORT}/token"
 PARENT_PATH = os.path.dirname(__file__)
 LOG_PATH = PARENT_PATH + '/log/data-aggergator.log'
 
-# RedPanda prosumer configurations
+# NATS JetStream configuration.
+# BOOTSTRAP_SERVERS keeps its name but now holds the NATS URL(s).
+# CONSUMER_TOPIC / PRODUCER_TOPIC are used verbatim as JetStream subjects.
+STREAM_NAME = os.environ.get('STREAM_NAME', 'HLO')
+STREAM_SUBJECTS = os.environ.get(
+    'STREAM_SUBJECTS', 'fe2data,data2allocator,allocator2deployment').split(
+        ',')
+
 consumer_config = {
     'bootstrap.servers':
     os.environ.get('BOOTSTRAP_SERVERS',
-                   'redpanda-0.redpanda.redpanda.svc.cluster.local:9093'),
-    'group.id':
-    os.environ.get('GROUP_ID', 'python-consumer-dev'),
-    'auto.offset.reset':
-    os.environ.get('AUTO_OFFSET_RESET', 'earliest')
+                   'nats://nats.nats.svc.cluster.local:4222'),
+    'client.id':
+    'python-consumer-dev',
+    'connect.timeout':
+    5,  # Seconds to wait for the initial connection
+    'max.reconnect.attempts':
+    5,  # Reconnects before the client gives up and _consume_forever retries
 }
 
 producer_config = {
     'bootstrap.servers':
     os.environ.get('BOOTSTRAP_SERVERS',
-                   'redpanda-0.redpanda.redpanda.svc.cluster.local:9093'),
+                   'nats://nats.nats.svc.cluster.local:4222'),
     'client.id':
     'python-producer-dev',
-    'acks':
-    'all',  # Ensures better data durability
-    'retries':
-    5,  # Number of retries if the message fails to send
-    'retry.backoff.ms':
-    300  # Interval between retries
-    # 'group.id':
-    # os.environ.get('GROUP_ID', 'python-consumer'),
-    # 'auto.offset.reset':
-    # os.environ.get('AUTO_OFFSET_RESET', 'earliest')
+    'connect.timeout':
+    5,  # Seconds to wait for the initial connection
+    'max.reconnect.attempts':
+    5,  # Reconnects before the client gives up and the producer is reset
 }

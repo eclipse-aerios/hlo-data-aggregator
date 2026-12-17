@@ -1,21 +1,28 @@
 '''
     Component runtime Control
-    Subscribe to kafka and wait for events from HLO_FE_EP....
+    Subscribe to NATS and wait for events from HLO_FE_EP....
 '''
-from confluent_kafka import Consumer, KafkaException
+import asyncio
+
+import nats
+from nats.errors import TimeoutError as NatsTimeoutError
+from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, \
+    RetentionPolicy, StorageType, StreamConfig
+from nats.js.errors import NotFoundError
+
 from app import config
 from app.utils.log import get_app_logger
 import app.services.ngsild as ngsild
-from app.clients.kafka_client import parse_from_bytes, produce_message
+from app.clients.nats_client import parse_from_bytes, produce_message
 from app.utils import errors
 from app.services.continuum import set_service_failed
 
 logger = get_app_logger()
 
 
-def run() -> None:
+async def run() -> None:
     '''
-    Staying on a loop and awaiting redpanda messages
+    Staying on a loop and awaiting NATS messages
     Messages should be binary formated and modeled according to protobuf models in gitlab:
     https://gitlab.aeros-project.eu/wp3/t3.3/specs
     '''
@@ -28,73 +35,132 @@ def run() -> None:
     logger.info("TOKEN_URL: %s", config.TOKEN_URL)
 
     while True:
-        consumer = Consumer(config.consumer_config)
-        consumer.subscribe([config.CONSUMER_TOPIC])
+        try:
+            await _consume_forever()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "NATS consumer loop crashed; restarting consumer")
+            await asyncio.sleep(1)
+
+
+async def _ensure_stream(js) -> None:
+    '''
+    Make sure the stream exists and covers CONSUMER_TOPIC (idempotent).
+    '''
+    subjects = list(config.STREAM_SUBJECTS)
+    if config.CONSUMER_TOPIC and config.CONSUMER_TOPIC not in subjects:
+        subjects.append(config.CONSUMER_TOPIC)
+
+    try:
+        info = await js.stream_info(config.STREAM_NAME)
+    except NotFoundError:
+        await js.add_stream(
+            StreamConfig(
+                name=config.STREAM_NAME,
+                subjects=subjects,
+                retention=RetentionPolicy.WORK_QUEUE,
+                storage=StorageType.FILE,
+            ))
+        logger.info("NATS stream %s created with subjects %s",
+                    config.STREAM_NAME, subjects)
+        return
+
+    existing = list(info.config.subjects or [])
+    if config.CONSUMER_TOPIC and config.CONSUMER_TOPIC not in existing:
+        info.config.subjects = existing + [config.CONSUMER_TOPIC]
+        await js.update_stream(info.config)
+        logger.info("NATS stream %s updated to include subject %s",
+                    config.STREAM_NAME, config.CONSUMER_TOPIC)
+
+
+async def _on_error(ex: Exception) -> None:
+    logger.error("NATS client error: %s", ex)
+
+
+async def _on_disconnected() -> None:
+    logger.warning("NATS client disconnected")
+
+
+async def _on_reconnected() -> None:
+    logger.info("NATS client reconnected")
+
+
+async def _consume_forever() -> None:
+    nc = await nats.connect(
+        servers=config.consumer_config['bootstrap.servers'],
+        name=config.consumer_config['client.id'],
+        connect_timeout=config.consumer_config['connect.timeout'],
+        max_reconnect_attempts=config.consumer_config['max.reconnect.attempts'],
+        error_cb=_on_error,
+        disconnected_cb=_on_disconnected,
+        reconnected_cb=_on_reconnected,
+    )
+    try:
+        js = nc.jetstream()
+        await _ensure_stream(js)
+
+        # NATS JetStream durable consumers are scoped to the stream, not
+        # the subject, unlike Kafka's group.id (which is scoped per topic).
+        # Derive the durable name from the subject itself so each service's
+        # consumer on the shared HLO stream stays independent, with no
+        # separate GROUP_ID knob needed.
+        durable = f"{config.CONSUMER_TOPIC}-consumer"
+
+        sub = await js.pull_subscribe(
+            config.CONSUMER_TOPIC,
+            durable=durable,
+            stream=config.STREAM_NAME,
+            config=ConsumerConfig(deliver_policy=DeliverPolicy.ALL,
+                                  ack_policy=AckPolicy.EXPLICIT),
+        )
         logger.info(
-            "Kafka consumer started and subscribed to topic %s",
+            "NATS consumer started and subscribed to subject %s",
             config.CONSUMER_TOPIC,
         )
 
-        try:
-            _consume_forever(consumer)
-        except KeyboardInterrupt:
-            logger.info("Kafka consumer interrupted by user")
-            break
-        except Exception:
-            logger.exception(
-                "Kafka consumer loop crashed; restarting consumer")
-        finally:
-            logger.info("Closing kafka consumer")
-            consumer.close()
+        while True:
+            try:
+                msgs = await sub.fetch(1, timeout=1)
+            except NatsTimeoutError:
+                continue
+
+            for msg in msgs:
+                await _process_message(msg)
+    finally:
+        logger.info("Closing NATS consumer")
+        await nc.drain()
 
 
-def _consume_forever(consumer: Consumer) -> None:
-    while True:
-        msg = consumer.poll(timeout=1.0)
-
-        if msg is None:
-            continue
-
-        if msg.error():
-            _handle_kafka_poll_error(msg)
-
-        _process_message(consumer, msg)
-
-
-def _handle_kafka_poll_error(msg) -> None:
-    err = msg.error()
-    logger.error("Kafka consumer error: %s", err)
-    raise KafkaException(err)
-
-
-def _process_message(consumer: Consumer, msg) -> None:
+async def _process_message(msg) -> None:
     try:
-        _process_message_impl(consumer, msg)
+        await _process_message_impl(msg)
     except Exception:
         logger.exception(
-            "Unexpected uncaught failure while processing Kafka message")
-        consumer.commit(asynchronous=True)
+            "Unexpected uncaught failure while processing NATS message")
+        await msg.ack()
 
 
-def _process_message_impl(consumer: Consumer, msg) -> None:
-    event_data = msg.value()
+async def _process_message_impl(msg) -> None:
+    event_data = msg.data
     logger.info("Message received: %s", event_data)
 
     if not event_data:
-        logger.warning("Received empty message on Kafka topic, skipping")
-        consumer.commit(asynchronous=True)
+        logger.warning("Received empty message on NATS subject, skipping")
+        await msg.ack()
         return
 
     protbuf_msg = parse_from_bytes(event_data)
-    logger.info("Deserialize input from RedPanda: %s", protbuf_msg)
+    logger.info("Deserialize input from NATS: %s", protbuf_msg)
 
     service_id = protbuf_msg.service.id
 
     try:
         hlo_allocator_output_py = ngsild.create_hlo_allocator_py(service_id)
     except errors.aeriosError as ex:
-        fail_service_and_commit(
-            consumer,
+        await fail_service_and_commit(
+            msg,
             service_id,
             "Failed to build allocator payload",
             ex,
@@ -106,7 +172,7 @@ def _process_message_impl(consumer: Consumer, msg) -> None:
             "No allocator output produced for service %s; committing message",
             service_id,
         )
-        consumer.commit(asynchronous=True)
+        await msg.ack()
         return
 
     if config.DEV:
@@ -114,17 +180,17 @@ def _process_message_impl(consumer: Consumer, msg) -> None:
 
     produce_message(hlo_allocator_output_py)
 
-    consumer.commit(asynchronous=True)
+    await msg.ack()
 
 
-def fail_service_and_commit(
-    consumer,
+async def fail_service_and_commit(
+    msg,
     service_id: str,
     message: str,
     exc: Exception | None = None,
 ) -> None:
     '''
-    a single rollback exit helper to mark the service as failed in CB and commit the message, 
+    a single rollback exit helper to mark the service as failed in CB and ack the message,
         to avoid reprocessing of messages that cause exceptions
     '''
     if exc is not None:
@@ -141,4 +207,4 @@ def fail_service_and_commit(
             rollback_ex,
         )
 
-    consumer.commit(asynchronous=True)
+    await msg.ack()
