@@ -1,5 +1,6 @@
 """Offline Helm aggregation and initial-placement checks; no app startup or clients."""
-import importlib.util
+import os
+from importlib import import_module
 import json
 from pathlib import Path
 import sys
@@ -7,15 +8,13 @@ import types
 import unittest
 from unittest.mock import Mock, patch
 
+# Keep third-party runtimes loaded when the isolated app modules are removed.
+# Reloading protobuf's native extension invalidates the first descriptor pool.
+import nats
+from google.protobuf import descriptor_pool
+import pydantic
+
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def load_file(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 def load_pipeline():
@@ -26,9 +25,6 @@ def load_pipeline():
         module = types.ModuleType(name)
         module.__path__ = [str(ROOT / "src" / name.replace(".", "/"))]
         modules[name] = module
-    config = types.ModuleType("app.config")
-    config.DEV, config.PRODUCER_TOPIC, config.producer_config = False, "offline", {}
-    modules["app.config"] = config
     log = types.ModuleType("app.utils.log")
     log.get_app_logger = lambda: Mock()
     modules["app.utils.log"] = log
@@ -39,18 +35,20 @@ def load_pipeline():
     continuum.set_service_failed = Mock()
     continuum.set_service_component_status = Mock()
     modules["app.services.continuum"] = continuum
-    kafka = types.ModuleType("confluent_kafka")
-    kafka.Producer, kafka.KafkaException = Mock, type("KafkaException", (Exception,), {})
-    modules["confluent_kafka"] = kafka
-    with patch.dict(sys.modules, modules):
-        models = load_file("app.app_models.api.aeros_continuum", ROOT / "src/app/app_models/api/aeros_continuum.py")
-        errors = load_file("app.utils.errors", ROOT / "src/app/utils/errors.py")
-        serializer = load_file("app.clients.kafka_client", ROOT / "src/app/clients/kafka_client.py")
-        ngsild = load_file("app.services.ngsild", ROOT / "src/app/services/ngsild.py")
-    return models, serializer, ngsild, errors
+    env = {"CONSUMER_TOPIC": "fe2data", "PRODUCER_TOPIC": "data2allocator",
+           "STREAM_NAME": "HLO", "STREAM_SUBJECTS": "fe2data,data2allocator,allocator2deployment",
+           "BOOTSTRAP_SERVERS": "nats://offline.invalid:4222"}
+    with patch.dict(os.environ, env), patch.dict(sys.modules, modules):
+        config = import_module("app.config")
+        models = import_module("app.app_models.api.aeros_continuum")
+        errors = import_module("app.utils.errors")
+        serializer = import_module("app.clients.nats_client")
+        ngsild = import_module("app.services.ngsild")
+        loop = import_module("app.loop")
+    return models, serializer, ngsild, errors, config, loop
 
 
-MODELS, KAFKA, NGSI, ERRORS = load_pipeline()
+MODELS, NATS, NGSI, ERRORS, CONFIG, LOOP = load_pipeline()
 STATUS = MODELS.ServiceComponentStatusEnum
 VALUES = {"replicaCount": 2, "service": {"ports": [80, 443]}, "enabled": True}
 
@@ -97,7 +95,7 @@ class HelmAggregationTests(unittest.TestCase):
     def test_helm_values_are_json_once_including_empty_object(self):
         for value in (VALUES, json.dumps(VALUES), {}):
             with self.subTest(value=value):
-                serialized = KAFKA.get_service_components(component(envVars=[dict(key="OTHER", value="unchanged"), dict(key="VALUES", value=value)]))
+                serialized = NATS.get_service_components(component(envVars=[dict(key="OTHER", value="unchanged"), dict(key="VALUES", value=value)]))
                 self.assertEqual(json.loads(serialized.envVars[1].value), {} if value == {} else VALUES)
                 self.assertEqual(serialized.envVars[0].value, "unchanged")
                 self.assertEqual((serialized.image, serialized.containerType, serialized.namespace, serialized.timeout),
@@ -105,7 +103,7 @@ class HelmAggregationTests(unittest.TestCase):
                 self.assertEqual((serialized.credentials.username, serialized.credentials.password), ("user", "secret"))
 
     def test_absent_values_and_metadata_do_not_create_fake_values(self):
-        serialized = KAFKA.get_service_components(component(envVars=[], namespace=None, timeout=None, containerResource=None))
+        serialized = NATS.get_service_components(component(envVars=[], namespace=None, timeout=None, containerResource=None))
         self.assertEqual(list(serialized.envVars), [])
         self.assertEqual((serialized.namespace, serialized.timeout), ("", ""))
         self.assertEqual(serialized.image, "https://charts.invalid|web:1.2.3")
@@ -115,14 +113,14 @@ class HelmAggregationTests(unittest.TestCase):
                              namespace=None, timeout=None, envVars=[dict(key="VALUES", value="ordinary"), dict(key="EMPTY", value=None)],
                              cliArgs=[dict(key="--run", value="now")], isJob=True, exposePorts=True,
                              networkPorts=[dict(id="port", portNumber=5353, portProtocol="UDP")])
-        serialized = KAFKA.get_service_components(ordinary)
+        serialized = NATS.get_service_components(ordinary)
         self.assertEqual(serialized.image, "registry.invalid/web:1")
         self.assertEqual(serialized.containerType, "Docker")
         self.assertEqual([(v.key, v.value) for v in serialized.envVars], [("VALUES", "ordinary"), ("EMPTY", "")])
         self.assertEqual([(v.key, v.value) for v in serialized.cliArgs], [("--run", "now")])
         self.assertTrue(serialized.isJob)
         self.assertTrue(serialized.exposePorts)
-        self.assertEqual([(p.number, p.protocol) for p in serialized.ports], [(5353, KAFKA.hlo.UDP)])
+        self.assertEqual([(p.number, p.protocol) for p in serialized.ports], [(5353, NATS.hlo.UDP)])
 
     def test_manual_eligible_target_is_preserved_without_discovery(self):
         ie = candidate()
@@ -188,7 +186,7 @@ class HelmAggregationTests(unittest.TestCase):
         eligibility.assert_not_called()
         client.assert_not_called()
         self.assertEqual(result.infrastructure_element_candidates, [])
-        serialized = KAFKA.get_service_components(result.service_component_definition)
+        serialized = NATS.get_service_components(result.service_component_definition)
         self.assertEqual(serialized.containerType, "HelmChart")
         self.assertEqual(serialized.infrastructure_element.id, ie.id)
 
@@ -214,8 +212,8 @@ class HelmAggregationTests(unittest.TestCase):
                           envVars=[dict(key="MODE", value="prod")], infrastructureElementRequirements=requirements)
         with patch.object(NGSI, "get_service_components", return_value=[helm, image]):
             output = NGSI.create_hlo_allocator_py(helm.service)
-        wire = KAFKA.create_hloallocator_output(output)
-        restored = KAFKA.aggregator.HLOAllocatorOutput.FromString(wire.SerializeToString())
+        wire = NATS.create_hloallocator_output(output)
+        restored = NATS.aggregator.HLOAllocatorOutput.FromString(wire.SerializeToString())
         definitions = [v.service_component_definition for v in restored.service_component_requirements]
         self.assertEqual([v.containerType for v in definitions], ["HelmChart", "Docker"])
         self.assertEqual([v.image for v in definitions], [helm.containerResource, "web:1"])

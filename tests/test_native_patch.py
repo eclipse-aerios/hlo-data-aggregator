@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from pydantic import ValidationError
 
-from test_helm_deployment import MODELS, KAFKA, NGSI, candidate, component
+from test_helm_deployment import MODELS, NATS, NGSI, candidate, component
 from test_helm_patch import updating
 
 
@@ -25,8 +25,8 @@ def native_update(technology="Docker", **overrides):
 
 
 def wire_definition(requirement):
-    message = KAFKA.create_hloallocator_output([requirement])
-    restored = KAFKA.aggregator.HLOAllocatorOutput.FromString(message.SerializeToString())
+    message = NATS.create_hloallocator_output([requirement])
+    restored = NATS.aggregator.HLOAllocatorOutput.FromString(message.SerializeToString())
     return restored.service_component_requirements[0].service_component_definition
 
 
@@ -121,7 +121,7 @@ class NativePatchAggregationTests(unittest.TestCase):
         self.assertTrue(restored.is_private)
         self.assertEqual((restored.credentials.username, restored.credentials.password),
                          ("existing-user", "existing-password"))
-        self.assertEqual([(p.number, p.protocol) for p in restored.ports], [(8080, KAFKA.hlo.TCP)])
+        self.assertEqual([(p.number, p.protocol) for p in restored.ports], [(8080, NATS.hlo.TCP)])
         self.assertEqual(dict(restored.service_component_constraints.constraints), {})
 
     def test_native_update_ignores_original_placement_requirements_and_ready_filter(self):

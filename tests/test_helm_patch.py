@@ -4,7 +4,7 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
-from test_helm_deployment import MODELS, KAFKA, NGSI, ERRORS, candidate, component, VALUES
+from test_helm_deployment import MODELS, NATS, NGSI, ERRORS, candidate, component, VALUES
 
 
 STATUS = MODELS.ServiceComponentStatusEnum
@@ -83,8 +83,8 @@ class HelmPatchAggregationTests(unittest.TestCase):
         request = updating(infrastructureElement=actual, containerResource="oci://registry.invalid/charts|web:2.0",
                            namespace="updated", timeout="240", envVars=[dict(key="VALUES", value=VALUES)])
         result = NGSI.create_service_component_requirement(request)
-        wire = KAFKA.create_hloallocator_output([result]).SerializeToString()
-        restored = KAFKA.aggregator.HLOAllocatorOutput.FromString(wire)
+        wire = NATS.create_hloallocator_output([result]).SerializeToString()
+        restored = NATS.aggregator.HLOAllocatorOutput.FromString(wire)
         update = restored.service_component_requirements[0].service_component_definition
         self.assertEqual(update.infrastructure_element.id, actual.id)
         self.assertEqual(update.infrastructure_element.domain.id, actual.domain.id)
@@ -100,7 +100,7 @@ class HelmPatchAggregationTests(unittest.TestCase):
     def test_empty_values_and_optional_nulls_have_defined_wire_defaults(self):
         request = updating(envVars=[dict(key="VALUES", value={})], cliArgs=None,
                            namespace=None, timeout=None, isJob=None, exposePorts=None)
-        result = KAFKA.get_service_components(request)
+        result = NATS.get_service_components(request)
         self.assertEqual(result.envVars[0].value, "{}")
         self.assertEqual((result.namespace, result.timeout), ("", ""))
         self.assertFalse(result.isJob)
@@ -117,7 +117,7 @@ class HelmPatchAggregationTests(unittest.TestCase):
             requirements = NGSI.create_hlo_allocator_py(update.service)
         discovery.assert_not_called()
         self.assertEqual(untouched.model_dump(), before)
-        wire = KAFKA.create_hloallocator_output(requirements)
+        wire = NATS.create_hloallocator_output(requirements)
         self.assertEqual([r.service_component_definition.id for r in wire.service_component_requirements],
                          [update.id])
         self.assertEqual(wire.service_component_requirements[0].service_component_definition.infrastructure_element.id,

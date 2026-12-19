@@ -152,8 +152,8 @@ Easier when using Makefile. Edit variables, if needed, and :
 ## Usage
 After pulling, activate virtual env, install requirements and cd to src. Then: 
 `$ python3 main.py`
-To use MVP redpanda deployment:
-`$ kubectl port-forward -n redpanda svc/redpanda 9093:9093`
+To use MVP NATS JetStream deployment:
+`$ kubectl port-forward -n nats svc/nats 4222:4222`
 
 
 ## Support

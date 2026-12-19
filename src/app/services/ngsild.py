@@ -1,3 +1,14 @@
+# Copyright (c) 2024 Contributors to the Eclipse Foundation
+#
+# See the NOTICE file(s) distributed with this work for additional
+# information regarding copyright ownership.
+#
+# This program and the accompanying materials are made available under
+# the terms of the Apache License, Version 2.0, which is available at
+# https://www.apache.org/licenses/LICENSE-2.0
+#
+# SPDX-License-Identifier: Apache-2.0
+
 '''
     Module with all functions to create pydantic objects for aerOS continuum entities
 '''
@@ -7,7 +18,7 @@ from pydantic import ValidationError
 from app.clients.cb_client import CBClient
 import app.app_models.api.aeros_continuum as aeros_C
 from app.services import continuum as c_utils
-from app.clients.kafka_client import produce_message
+from app.clients.nats_client import produce_message
 from app.utils.log import get_app_logger
 from app.config import DEV
 from app.utils import errors
