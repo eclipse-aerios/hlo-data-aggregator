@@ -104,6 +104,7 @@ class NatsProducerTests(unittest.TestCase):
                    updating(id=SERVICE + ":Component:untouched", serviceComponentStatus=STATUS.RUNNING)]
         broker = Mock()
         broker.query_entities.return_value = [record.model_dump() for record in records]
+        del broker.query_entities.return_value[-1]["containerImage"]
         with patch.object(NGSI, "CBClient", return_value=broker), patch.object(self.nc, "publish") as ack:
             asyncio.run(LOOP._process_message(msg))
             ack.assert_awaited_once_with("ack.1")
@@ -179,6 +180,29 @@ class NatsProducerTests(unittest.TestCase):
                 self.nc.drain.reset_mock()
                 self.assertIsNone(NATS._producer)
         self.assertEqual(self.connect.await_count, 2)
+
+    def test_transport_failures_leave_delivery_pending_then_recover(self):
+        incoming = NATS.aggregator.HLOFEInput(service={"id": SERVICE}).SerializeToString()
+        for kind in ("connection", "timeout", "rejection"):
+            with self.subTest(kind=kind), patch.object(LOOP.ngsild, "create_hlo_allocator_py", return_value=self.payload), patch.object(LOOP, "set_service_failed") as rollback, patch.object(self.nc, "publish") as ack:
+                NATS.reset_producer()
+                self.nc.request.reset_mock()
+                if kind == "connection":
+                    self.connect.side_effect = [NoServersError(), self.nc]
+                else:
+                    self.nc.request.side_effect = [NatsTimeoutError() if kind == "timeout" else
+                        Msg(self.nc, data=b'{"error":{"code":400,"err_code":10054}}'), self.nc.request.return_value]
+                msg = Msg(self.nc, subject="fe2data", reply="ack.1", data=incoming)
+                with self.assertRaises(NATS.RetryablePublicationError):
+                    asyncio.run(LOOP._process_message(msg))
+                ack.assert_not_awaited()
+                self.assertFalse(msg.is_acked)
+                asyncio.run(LOOP._process_message(msg))
+                ack.assert_awaited_once_with("ack.1")
+                rollback.assert_not_called()
+                self.assertEqual(self.nc.request.await_args.args, ("data2allocator",
+                    NATS.create_hloallocator_output(self.payload).SerializeToString()))
+                self.nc.request.side_effect = self.connect.side_effect = None
 
     def test_missing_stream_is_file_backed_work_queue_with_all_hlo_subjects(self):
         js = AsyncMock()

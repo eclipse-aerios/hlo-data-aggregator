@@ -74,9 +74,20 @@ class HelmPatchAggregationTests(unittest.TestCase):
         requirements.assert_not_called()
         resolution.assert_not_called()
         self.assertEqual(result[0].infrastructureElement, saved["infrastructureElement"])
-        self.assertEqual(result[1].serviceComponentStatus, STATUS.RUNNING)
-        self.assertIsNone(result[1].infrastructureElement)
+        self.assertEqual([item.id for item in result], [saved["id"]])
+        self.assertEqual(untouched["serviceComponentStatus"], STATUS.RUNNING)
+        self.assertIsNone(untouched["infrastructureElement"])
         self.assertEqual(broker, expected)
+
+    def test_malformed_participating_records_remain_invalid(self):
+        from pydantic import ValidationError
+        for status in (STATUS.UPDATING, STATUS.STARTING):
+            with self.subTest(status=status), patch.object(NGSI, "CBClient") as cb:
+                record = updating(serviceComponentStatus=status).model_dump()
+                del record["containerImage"]
+                cb.return_value.query_entities.return_value = [record]
+                with self.assertRaises(ValidationError):
+                    NGSI.create_hlo_allocator_py(record["service"])
 
     def test_update_metadata_and_assigned_ie_survive_real_wire(self):
         actual = candidate("assigned")

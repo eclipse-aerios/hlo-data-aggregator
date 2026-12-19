@@ -24,7 +24,7 @@ from nats.js.errors import NotFoundError
 from app import config
 from app.utils.log import get_app_logger
 import app.services.ngsild as ngsild
-from app.clients.nats_client import parse_from_bytes, produce_message
+from app.clients.nats_client import RetryablePublicationError, parse_from_bytes, produce_message
 from app.utils import errors
 from app.services.continuum import set_service_failed
 
@@ -147,6 +147,8 @@ async def _consume_forever() -> None:
 async def _process_message(msg) -> None:
     try:
         await _process_message_impl(msg)
+    except RetryablePublicationError:
+        raise  # Leave delivery pending for the existing consumer restart loop.
     except Exception:
         logger.exception(
             "Unexpected uncaught failure while processing NATS message")

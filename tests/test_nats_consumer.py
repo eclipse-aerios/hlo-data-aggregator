@@ -127,8 +127,8 @@ class JetStreamConsumerTests(unittest.IsolatedAsyncioTestCase):
         self.nc.publish.assert_awaited_once_with("ack.1")
         self.produce.assert_not_called()
 
-    async def test_publication_error_is_acknowledged_without_changing_lifecycle_authority(self):
-        self.produce.side_effect = ERRORS.ServiceUnavailableError("JetStream publish failed")
+    async def test_permanent_publication_error_is_acknowledged_without_service_rollback(self):
+        self.produce.side_effect = ERRORS.ServiceUnavailableError("invalid outbound data")
         await LOOP._process_message(self.message())
         self.produce.assert_called_once_with(self.aggregate.return_value)
         self.nc.publish.assert_awaited_once_with("ack.1")

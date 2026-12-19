@@ -26,11 +26,12 @@ from threading import Lock, Thread
 from typing import List, Optional
 
 import nats
+from nats import errors as transport_errors
 from nats.aio.client import Client as NatsClient
 from nats.errors import Error as NatsError
 from nats.js import JetStreamContext
 from nats.js.api import RetentionPolicy, StorageType, StreamConfig
-from nats.js.errors import NotFoundError
+from nats.js.errors import APIError, NoStreamResponseError, NotFoundError
 
 from app.config import (PRODUCER_TOPIC, STREAM_NAME, STREAM_SUBJECTS,
                         producer_config, DEV)
@@ -432,6 +433,8 @@ async def _get_producer_async() -> NatsClient:
                         producer_config['bootstrap.servers'])
         except Exception as ex:
             _producer = None
+            if _retryable_publication_error(ex):
+                raise RetryablePublicationError(f"Failed to initialize NATS producer: {ex}") from ex
             raise errors.ServiceUnavailableError(
                 f"Failed to initialize NATS producer: {ex}") from ex
 
@@ -481,6 +484,21 @@ async def _publish_async(payload2allocator, timeout: float):
     return await js.publish(PRODUCER_TOPIC, protobuf_msg, timeout=timeout)
 
 
+class RetryablePublicationError(errors.ServiceUnavailableError):
+    """Downstream publication was not confirmed and the input should be retried."""
+
+
+def _retryable_publication_error(exc):
+    if isinstance(exc, APIError):
+        # 10054 is the configurable JetStream stream message-size limit.
+        return exc.code in (404, 408, 429, 500, 503) or exc.err_code == 10054
+    return isinstance(exc, (OSError, NoStreamResponseError,
+                            transport_errors.NoServersError, transport_errors.NoRespondersError,
+                            transport_errors.StaleConnectionError, transport_errors.ConnectionClosedError,
+                            transport_errors.ConnectionReconnectingError, transport_errors.ConnectionDrainingError,
+                            transport_errors.OutboundBufferLimitError))
+
+
 def produce_message(payload2allocator, timeout: float = 10.0) -> None:
     """
     Produce allocator output to NATS and wait for delivery confirmation.
@@ -493,6 +511,8 @@ def produce_message(payload2allocator, timeout: float = 10.0) -> None:
             OSError) as ex:
         reset_producer()
         logger.error("NATS delivery failed: %s", ex)
+        if _retryable_publication_error(ex):
+            raise RetryablePublicationError(f"NATS publish failed: {ex}") from ex
         raise errors.ServiceUnavailableError(
             f"NATS publish failed: {ex}") from ex
     except Exception as ex:

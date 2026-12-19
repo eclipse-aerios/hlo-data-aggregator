@@ -206,31 +206,22 @@ def get_service_components(entity_id) -> List[aeros_C.ServiceComponent]:
 
     service_components_list_json = cb_client.query_entities(
         f'format=simplified&type=ServiceComponent&q=service=="{entity_id}"')
-    for item in service_components_list_json:
-        if (isinstance(item, dict)
-                and item.get("serviceComponentStatus") == aeros_C.ServiceComponentStatusEnum.UPDATING
-                and item.get("containerType") in (None, "", "Docker")):
-            try:
-                validate_native_metadata(item)
-            except ValueError as exc:
-                update_ids = [entry["id"] for entry in service_components_list_json
-                              if isinstance(entry, dict)
-                              and entry.get("serviceComponentStatus") == aeros_C.ServiceComponentStatusEnum.UPDATING
-                              and isinstance(entry.get("id"), str) and entry["id"]]
-                raise NativeUpdateMetadataError(str(exc), update_ids) from exc
-    service_components_py = [
-        aeros_C.ServiceComponent(**item)
-        for item in service_components_list_json
-    ]
-    updating = any(component.serviceComponentStatus == aeros_C.ServiceComponentStatusEnum.UPDATING
-                   for component in service_components_py)
+    updates = [item for item in service_components_list_json if isinstance(item, dict)
+               and item.get("serviceComponentStatus") == aeros_C.ServiceComponentStatusEnum.UPDATING]
+    if updates:
+        for item in updates:
+            if item.get("containerType") in (None, "", "Docker"):
+                try:
+                    validate_native_metadata(item)
+                except ValueError as exc:
+                    update_ids = [entry["id"] for entry in updates
+                                  if isinstance(entry.get("id"), str) and entry["id"]]
+                    raise NativeUpdateMetadataError(str(exc), update_ids) from exc
+        # The update path resolves the existing assignments after model validation.
+        return [aeros_C.ServiceComponent(**item) for item in updates]
+
+    service_components_py = [aeros_C.ServiceComponent(**item) for item in service_components_list_json]
     for scomponent in service_components_py:
-        if updating:
-            # Updates use the current component assignment, never the original
-            # placement requirements. Enrich in the update branch below so an
-            # error can be handled without failing unrelated service components.
-            # Untouched components must not perform retry/placement work either.
-            continue
         # When removing we need to have the IE where component is allocated
         if scomponent.serviceComponentStatus in [
                 aeros_C.ServiceComponentStatusEnum.REMOVING,
