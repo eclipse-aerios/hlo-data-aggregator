@@ -86,8 +86,9 @@ class HelmPatchAggregationTests(unittest.TestCase):
                 record = updating(serviceComponentStatus=status).model_dump()
                 del record["containerImage"]
                 cb.return_value.query_entities.return_value = [record]
-                with self.assertRaises(ValidationError):
+                with self.assertRaises(NGSI.InvalidParticipants) as invalid:
                     NGSI.create_hlo_allocator_py(record["service"])
+                self.assertIsInstance(invalid.exception.__cause__, ValidationError)
 
     def test_update_metadata_and_assigned_ie_survive_real_wire(self):
         actual = candidate("assigned")
@@ -220,7 +221,8 @@ class HelmPatchAggregationTests(unittest.TestCase):
         with patch.object(NGSI, "get_service_components", return_value=[update, untouched]), \
              patch.object(NGSI.c_utils, "set_service_failed") as all_failed, \
              patch.object(NGSI.c_utils, "set_service_component_status", side_effect=ERRORS.ServiceUnavailableError("broker write failed")):
-            self.assertIsNone(NGSI.create_hlo_allocator_py(update.service))
+            with self.assertRaises(ERRORS.LifecyclePending):
+                NGSI.create_hlo_allocator_py(update.service)
         all_failed.assert_not_called()
         self.assertEqual(untouched.model_dump(), before)
 

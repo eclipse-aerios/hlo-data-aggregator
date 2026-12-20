@@ -119,12 +119,13 @@ class JetStreamConsumerTests(unittest.IsolatedAsyncioTestCase):
         self.produce.assert_not_called()
         self.rollback.assert_not_called()
 
-    async def test_aggregation_error_attempts_service_rollback_and_acks_even_if_write_fails(self):
+    async def test_aggregation_error_attempts_service_rollback_and_leaves_pending_if_write_fails(self):
         self.aggregate.side_effect = ERRORS.ServiceUnavailableError("lookup failed")
         self.rollback.side_effect = ERRORS.ServiceUnavailableError("rollback failed")
-        await LOOP._process_message(self.message())
+        with self.assertRaises(ERRORS.LifecyclePending):
+            await LOOP._process_message(self.message())
         self.rollback.assert_called_once_with(SERVICE)
-        self.nc.publish.assert_awaited_once_with("ack.1")
+        self.nc.publish.assert_not_awaited()
         self.produce.assert_not_called()
 
     async def test_permanent_publication_error_is_acknowledged_without_service_rollback(self):

@@ -42,3 +42,7 @@ class ConflictError(aeriosError):
 
 class ServiceUnavailableError(aeriosError):
     """503 Service Unavailable"""
+
+
+class LifecyclePending(Exception):
+    """The service event must remain pending until its outcome is durable."""

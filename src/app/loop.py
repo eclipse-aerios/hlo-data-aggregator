@@ -147,7 +147,7 @@ async def _consume_forever() -> None:
 async def _process_message(msg) -> None:
     try:
         await _process_message_impl(msg)
-    except RetryablePublicationError:
+    except (RetryablePublicationError, errors.LifecyclePending):
         raise  # Leave delivery pending for the existing consumer restart loop.
     except Exception:
         logger.exception(
@@ -175,6 +175,10 @@ async def _process_message_impl(msg) -> None:
 
     try:
         hlo_allocator_output_py = ngsild.create_hlo_allocator_py(service_id)
+    except ngsild.InvalidParticipants as failure:
+        ngsild.record_invalid_participants(failure)
+        await msg.ack()
+        return
     except errors.aeriosError as ex:
         await fail_service_and_commit(
             msg,
@@ -221,4 +225,5 @@ async def fail_service_and_commit(
             rollback_ex,
         )
 
+        raise errors.LifecyclePending("Service rollback incomplete") from rollback_ex
     await msg.ack()

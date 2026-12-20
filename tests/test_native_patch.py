@@ -253,8 +253,9 @@ class NativePatchAggregationTests(unittest.TestCase):
                 client.query_entities.return_value = [raw]
                 with patch.object(NGSI, "CBClient", return_value=client), \
                      patch.object(NGSI, "get_aeros_ie") as resolve, \
-                     self.assertRaises(ValidationError):
+                     self.assertRaises(NGSI.InvalidParticipants) as invalid:
                     NGSI.get_service_components(SERVICE)
+                self.assertIsInstance(invalid.exception.__cause__, ValidationError)
                 resolve.assert_not_called()
 
     def test_raw_update_resolves_exact_references_fresh_without_changing_create_caches(self):

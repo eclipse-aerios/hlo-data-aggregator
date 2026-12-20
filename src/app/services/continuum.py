@@ -12,6 +12,7 @@
 '''
   Module with funcions to check or update continuum state represantations
 '''
+from app.utils import errors
 from typing import List
 from app.clients.cb_client import CBClient
 from app.app_models.api.aeros_continuum import ServiceComponentStatusEnum as status
@@ -93,7 +94,8 @@ def set_service_action_type(service_id: str, action_type: str) -> None:
             "value": action_type,
         }
     }
-    cb_client.patch_entity(entity_id=service_id, upd_object=data)
+    if cb_client.patch_entity(entity_id=service_id, upd_object=data) != 204:
+        raise errors.ServiceUnavailableError(f"Orion-LD did not confirm status write for {service_id}")
 
 
 def set_service_failed(service_id: str) -> None:
@@ -119,7 +121,8 @@ def set_service_component_status(scomponent_id, scomponent_status: str):
             "object": scomponent_status
         }
     }
-    cb_client.patch_entity(entity_id=scomponent_id, upd_object=data)
+    if cb_client.patch_entity(entity_id=scomponent_id, upd_object=data) != 204:
+        raise errors.ServiceUnavailableError(f"Orion-LD did not confirm status write for {scomponent_id}")
 
 
 def set_service_component_status_attr(scomponent_id, scomponent_status: str):
